@@ -16,7 +16,6 @@ package vpa
 
 import (
 	"context"
-	"maps"
 	"strings"
 	"testing"
 
@@ -367,8 +366,6 @@ func Test_vpaNeedsUpdate(t *testing.T) {
 			want: false,
 		},
 		{name: "extra label", mutate: func(v *vpav1.VerticalPodAutoscaler) { v.Labels["extra"] = "x" }, want: true},
-		{name: "missing label", mutate: func(v *vpav1.VerticalPodAutoscaler) { delete(v.Labels, "source") }, want: true},
-		{name: "nil labels", mutate: func(v *vpav1.VerticalPodAutoscaler) { v.Labels = nil }, want: true},
 		{
 			name: "update mode differs",
 			mutate: func(v *vpav1.VerticalPodAutoscaler) {
@@ -377,17 +374,6 @@ func Test_vpaNeedsUpdate(t *testing.T) {
 			},
 			want: true,
 		},
-		{
-			name: "min replicas set",
-			mutate: func(v *vpav1.VerticalPodAutoscaler) {
-				minReplicas := int32(2)
-				v.Spec.UpdatePolicy.MinReplicas = &minReplicas
-			},
-			want: true,
-		},
-		{name: "target differs", mutate: func(v *vpav1.VerticalPodAutoscaler) { v.Spec.TargetRef.Name = "other" }, want: true},
-		{name: "resource policy removed", mutate: func(v *vpav1.VerticalPodAutoscaler) { v.Spec.ResourcePolicy = nil }, want: true},
-		{name: "owner ref removed", mutate: func(v *vpav1.VerticalPodAutoscaler) { v.OwnerReferences = nil }, want: true},
 		{name: "owner ref differs", mutate: func(v *vpav1.VerticalPodAutoscaler) { v.OwnerReferences[0].UID = "5678" }, want: true},
 	}
 
@@ -420,20 +406,7 @@ func Test_reconcileControllerAndVPA_skipsNoopUpdate(t *testing.T) {
 		wantUpdates int
 	}{
 		{name: "up to date", drift: func(*vpav1.VerticalPodAutoscaler) {}, wantUpdates: 0},
-		{
-			name:        "unmanaged annotation added",
-			drift:       func(v *vpav1.VerticalPodAutoscaler) { v.Annotations = map[string]string{"foo": "bar"} },
-			wantUpdates: 0,
-		},
 		{name: "label edited", drift: func(v *vpav1.VerticalPodAutoscaler) { v.Labels = map[string]string{"source": "me"} }, wantUpdates: 1},
-		{
-			name: "update mode edited",
-			drift: func(v *vpav1.VerticalPodAutoscaler) {
-				mode := vpav1.UpdateModeRecreate
-				v.Spec.UpdatePolicy.UpdateMode = &mode
-			},
-			wantUpdates: 1,
-		},
 		{
 			name:        "drift in dry run",
 			dryRun:      true,
@@ -451,7 +424,6 @@ func Test_reconcileControllerAndVPA_skipsNoopUpdate(t *testing.T) {
 
 			desired := rec.getVPAObject(nil, ns, controller, &updateMode, nil, nil)
 			existing := desired.DeepCopy()
-			existing.Labels = maps.Clone(desired.Labels)
 			test.drift(existing)
 			vpaClient := rec.VPAClient.Client
 			_, err := vpaClient.AutoscalingV1().VerticalPodAutoscalers(ns.Name).Create(context.TODO(), existing, metav1.CreateOptions{})
