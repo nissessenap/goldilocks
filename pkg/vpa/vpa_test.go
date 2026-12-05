@@ -16,6 +16,7 @@ package vpa
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"testing"
 
@@ -23,13 +24,16 @@ import (
 	"github.com/fairwindsops/goldilocks/pkg/utils"
 	"github.com/stretchr/testify/assert"
 
+	autoscaling "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	vpav1 "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
+	vpafake "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/clientset/versioned/fake"
 )
 
 func setupVPAForTests(t *testing.T) {
@@ -314,6 +318,164 @@ func Test_updateVPA(t *testing.T) {
 	assert.NotEqual(t, &testVPA, currVPA)
 	// check that the update mode changed
 	assert.Equal(t, updateModeRecreate, *currVPA.Spec.UpdatePolicy.UpdateMode)
+}
+
+func Test_vpaNeedsUpdate(t *testing.T) {
+	updateModeOff := vpav1.UpdateModeOff
+	base := func() *vpav1.VerticalPodAutoscaler {
+		return &vpav1.VerticalPodAutoscaler{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "goldilocks-test",
+				Namespace: "testing",
+				Labels:    map[string]string{"creator": "Fairwinds", "source": "goldilocks"},
+				OwnerReferences: []metav1.OwnerReference{
+					{APIVersion: "apps/v1", Kind: "Deployment", Name: "test", UID: "1234"},
+				},
+			},
+			Spec: vpav1.VerticalPodAutoscalerSpec{
+				TargetRef:    &autoscaling.CrossVersionObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Name: "test"},
+				UpdatePolicy: &vpav1.PodUpdatePolicy{UpdateMode: &updateModeOff},
+				ResourcePolicy: &vpav1.PodResourcePolicy{
+					ContainerPolicies: []vpav1.ContainerResourcePolicy{
+						{ContainerName: "*", MinAllowed: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
+					},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name   string
+		mutate func(existing *vpav1.VerticalPodAutoscaler)
+		want   bool
+	}{
+		{name: "identical", mutate: func(*vpav1.VerticalPodAutoscaler) {}, want: false},
+		{
+			name: "unmanaged fields differ",
+			mutate: func(v *vpav1.VerticalPodAutoscaler) {
+				v.ResourceVersion = "42"
+				v.Annotations = map[string]string{"foo": "bar"}
+				v.Status.Conditions = []vpav1.VerticalPodAutoscalerCondition{{Type: vpav1.RecommendationProvided, Status: corev1.ConditionTrue}}
+			},
+			want: false,
+		},
+		{
+			name: "semantically equal quantity",
+			mutate: func(v *vpav1.VerticalPodAutoscaler) {
+				v.Spec.ResourcePolicy.ContainerPolicies[0].MinAllowed[corev1.ResourceCPU] = resource.MustParse("1000m")
+			},
+			want: false,
+		},
+		{name: "extra label", mutate: func(v *vpav1.VerticalPodAutoscaler) { v.Labels["extra"] = "x" }, want: true},
+		{name: "missing label", mutate: func(v *vpav1.VerticalPodAutoscaler) { delete(v.Labels, "source") }, want: true},
+		{name: "nil labels", mutate: func(v *vpav1.VerticalPodAutoscaler) { v.Labels = nil }, want: true},
+		{
+			name: "update mode differs",
+			mutate: func(v *vpav1.VerticalPodAutoscaler) {
+				mode := vpav1.UpdateModeRecreate
+				v.Spec.UpdatePolicy.UpdateMode = &mode
+			},
+			want: true,
+		},
+		{
+			name: "min replicas set",
+			mutate: func(v *vpav1.VerticalPodAutoscaler) {
+				minReplicas := int32(2)
+				v.Spec.UpdatePolicy.MinReplicas = &minReplicas
+			},
+			want: true,
+		},
+		{name: "target differs", mutate: func(v *vpav1.VerticalPodAutoscaler) { v.Spec.TargetRef.Name = "other" }, want: true},
+		{name: "resource policy removed", mutate: func(v *vpav1.VerticalPodAutoscaler) { v.Spec.ResourcePolicy = nil }, want: true},
+		{name: "owner ref removed", mutate: func(v *vpav1.VerticalPodAutoscaler) { v.OwnerReferences = nil }, want: true},
+		{name: "owner ref differs", mutate: func(v *vpav1.VerticalPodAutoscaler) { v.OwnerReferences[0].UID = "5678" }, want: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			existing := base()
+			test.mutate(existing)
+			assert.Equal(t, test.want, vpaNeedsUpdate(existing, base()))
+		})
+	}
+}
+
+func Test_reconcileControllerAndVPA_skipsNoopUpdate(t *testing.T) {
+	controller := Controller{
+		APIVersion: "apps/v1",
+		Kind:       "Deployment",
+		Name:       "test-vpa",
+		Unstructured: &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata":   map[string]any{"name": "test-vpa", "namespace": "testing"},
+		}},
+	}
+	updateMode := vpav1.UpdateModeOff
+
+	tests := []struct {
+		name        string
+		dryRun      bool
+		drift       func(existing *vpav1.VerticalPodAutoscaler)
+		wantUpdates int
+	}{
+		{name: "up to date", drift: func(*vpav1.VerticalPodAutoscaler) {}, wantUpdates: 0},
+		{
+			name:        "unmanaged annotation added",
+			drift:       func(v *vpav1.VerticalPodAutoscaler) { v.Annotations = map[string]string{"foo": "bar"} },
+			wantUpdates: 0,
+		},
+		{name: "label edited", drift: func(v *vpav1.VerticalPodAutoscaler) { v.Labels = map[string]string{"source": "me"} }, wantUpdates: 1},
+		{
+			name: "update mode edited",
+			drift: func(v *vpav1.VerticalPodAutoscaler) {
+				mode := vpav1.UpdateModeRecreate
+				v.Spec.UpdatePolicy.UpdateMode = &mode
+			},
+			wantUpdates: 1,
+		},
+		{
+			name:        "drift in dry run",
+			dryRun:      true,
+			drift:       func(v *vpav1.VerticalPodAutoscaler) { v.Spec.TargetRef.Name = "other" },
+			wantUpdates: 0,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			setupVPAForTests(t)
+			rec := GetInstance()
+			rec.DryRun = test.dryRun
+			ns := nsTesting.DeepCopy()
+
+			desired := rec.getVPAObject(nil, ns, controller, &updateMode, nil, nil)
+			existing := desired.DeepCopy()
+			existing.Labels = maps.Clone(desired.Labels)
+			test.drift(existing)
+			vpaClient := rec.VPAClient.Client
+			_, err := vpaClient.AutoscalingV1().VerticalPodAutoscalers(ns.Name).Create(context.TODO(), existing, metav1.CreateOptions{})
+			assert.NoError(t, err)
+			fakeClient := vpaClient.(*vpafake.Clientset)
+			fakeClient.ClearActions()
+
+			assert.NoError(t, rec.reconcileControllerAndVPA(ns, controller, existing, &updateMode, nil, nil))
+
+			updates := 0
+			for _, action := range fakeClient.Actions() {
+				if action.GetVerb() == "update" {
+					updates++
+				}
+			}
+			assert.Equal(t, test.wantUpdates, updates)
+
+			if test.wantUpdates > 0 {
+				got, err := vpaClient.AutoscalingV1().VerticalPodAutoscalers(ns.Name).Get(context.TODO(), desired.Name, metav1.GetOptions{})
+				assert.NoError(t, err)
+				assert.False(t, vpaNeedsUpdate(got, &desired), "managed fields should be restored")
+			}
+		})
+	}
 }
 
 func Test_listVPA(t *testing.T) {
