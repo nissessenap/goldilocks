@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	vpav1 "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/apis/autoscaling.k8s.io/v1"
+	vpafake "k8s.io/autoscaler/vertical-pod-autoscaler/pkg/client/clientset/versioned/fake"
 )
 
 func setupVPAForTests(t *testing.T) {
@@ -314,6 +315,82 @@ func Test_updateVPA(t *testing.T) {
 	assert.NotEqual(t, &testVPA, currVPA)
 	// check that the update mode changed
 	assert.Equal(t, updateModeRecreate, *currVPA.Spec.UpdatePolicy.UpdateMode)
+}
+
+func Test_reconcileControllerAndVPA_skipsNoopUpdate(t *testing.T) {
+	controller := Controller{
+		APIVersion: "apps/v1",
+		Kind:       "Deployment",
+		Name:       "test-vpa",
+		Unstructured: &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata":   map[string]any{"name": "test-vpa", "namespace": "testing"},
+		}},
+	}
+	updateMode := vpav1.UpdateModeOff
+
+	tests := []struct {
+		name        string
+		dryRun      bool
+		drift       func(existing *vpav1.VerticalPodAutoscaler)
+		wantUpdates int
+	}{
+		{
+			name:        "up to date",
+			drift:       func(*vpav1.VerticalPodAutoscaler) {},
+			wantUpdates: 0,
+		},
+		{
+			name: "label edited",
+			drift: func(v *vpav1.VerticalPodAutoscaler) {
+				v.Labels = map[string]string{"source": "me"}
+			},
+			wantUpdates: 1,
+		},
+		{
+			name:   "drift in dry run",
+			dryRun: true,
+			drift: func(v *vpav1.VerticalPodAutoscaler) {
+				v.Spec.TargetRef.Name = "other"
+			},
+			wantUpdates: 0,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			setupVPAForTests(t)
+			rec := GetInstance()
+			rec.DryRun = test.dryRun
+			ns := nsTesting.DeepCopy()
+
+			desired := rec.getVPAObject(nil, ns, controller, &updateMode, nil, nil)
+			existing := desired.DeepCopy()
+			test.drift(existing)
+			vpaClient := rec.VPAClient.Client
+			_, err := vpaClient.AutoscalingV1().VerticalPodAutoscalers(ns.Name).Create(context.TODO(), existing, metav1.CreateOptions{})
+			assert.NoError(t, err)
+			fakeClient := vpaClient.(*vpafake.Clientset)
+			fakeClient.ClearActions()
+
+			assert.NoError(t, rec.reconcileControllerAndVPA(ns, controller, existing, &updateMode, nil, nil))
+
+			updates := 0
+			for _, action := range fakeClient.Actions() {
+				if action.GetVerb() == "update" {
+					updates++
+				}
+			}
+			assert.Equal(t, test.wantUpdates, updates)
+
+			if test.wantUpdates > 0 {
+				got, err := vpaClient.AutoscalingV1().VerticalPodAutoscalers(ns.Name).Get(context.TODO(), desired.Name, metav1.GetOptions{})
+				assert.NoError(t, err)
+				assert.False(t, vpaNeedsUpdate(got, &desired), "managed fields should be restored")
+			}
+		})
+	}
 }
 
 func Test_listVPA(t *testing.T) {

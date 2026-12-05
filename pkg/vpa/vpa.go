@@ -29,6 +29,7 @@ import (
 	autoscaling "k8s.io/api/autoscaling/v1"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 
 	controllerLog "github.com/fairwindsops/controller-utils/pkg/log"
@@ -227,8 +228,9 @@ func (r Reconciler) reconcileControllerAndVPA(ns *corev1.Namespace, controller C
 		if err != nil {
 			return err
 		}
+	} else if !vpaNeedsUpdate(vpa, &desiredVPA) {
+		klog.V(5).Infof("%s/%s has an up-to-date VPA/%s, skipping update", controller.Kind, controller.Name, vpa.Name)
 	} else {
-		// vpa exists
 		klog.V(5).Infof("%s/%s has a VPA currently, updating VPA/%s", controller.Kind, controller.Name, controller.Name)
 		err := r.updateVPA(desiredVPA)
 		if err != nil {
@@ -237,6 +239,13 @@ func (r Reconciler) reconcileControllerAndVPA(ns *corev1.Namespace, controller C
 	}
 
 	return nil
+}
+
+// vpaNeedsUpdate reports whether any field goldilocks manages differs between the existing and desired VPA.
+func vpaNeedsUpdate(existing, desired *vpav1.VerticalPodAutoscaler) bool {
+	return !equality.Semantic.DeepEqual(existing.Labels, desired.Labels) ||
+		!equality.Semantic.DeepEqual(existing.Spec, desired.Spec) ||
+		!equality.Semantic.DeepEqual(existing.OwnerReferences, desired.OwnerReferences)
 }
 
 func (r Reconciler) listControllers(namespace string) ([]Controller, error) {
