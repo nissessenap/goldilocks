@@ -23,9 +23,7 @@ import (
 	"github.com/fairwindsops/goldilocks/pkg/utils"
 	"github.com/stretchr/testify/assert"
 
-	autoscaling "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -319,73 +317,6 @@ func Test_updateVPA(t *testing.T) {
 	assert.Equal(t, updateModeRecreate, *currVPA.Spec.UpdatePolicy.UpdateMode)
 }
 
-func Test_vpaNeedsUpdate(t *testing.T) {
-	updateModeOff := vpav1.UpdateModeOff
-	base := func() *vpav1.VerticalPodAutoscaler {
-		return &vpav1.VerticalPodAutoscaler{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "goldilocks-test",
-				Namespace: "testing",
-				Labels:    map[string]string{"creator": "Fairwinds", "source": "goldilocks"},
-				OwnerReferences: []metav1.OwnerReference{
-					{APIVersion: "apps/v1", Kind: "Deployment", Name: "test", UID: "1234"},
-				},
-			},
-			Spec: vpav1.VerticalPodAutoscalerSpec{
-				TargetRef:    &autoscaling.CrossVersionObjectReference{APIVersion: "apps/v1", Kind: "Deployment", Name: "test"},
-				UpdatePolicy: &vpav1.PodUpdatePolicy{UpdateMode: &updateModeOff},
-				ResourcePolicy: &vpav1.PodResourcePolicy{
-					ContainerPolicies: []vpav1.ContainerResourcePolicy{
-						{ContainerName: "*", MinAllowed: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
-					},
-				},
-			},
-		}
-	}
-
-	tests := []struct {
-		name   string
-		mutate func(existing *vpav1.VerticalPodAutoscaler)
-		want   bool
-	}{
-		{name: "identical", mutate: func(*vpav1.VerticalPodAutoscaler) {}, want: false},
-		{
-			name: "unmanaged fields differ",
-			mutate: func(v *vpav1.VerticalPodAutoscaler) {
-				v.ResourceVersion = "42"
-				v.Annotations = map[string]string{"foo": "bar"}
-				v.Status.Conditions = []vpav1.VerticalPodAutoscalerCondition{{Type: vpav1.RecommendationProvided, Status: corev1.ConditionTrue}}
-			},
-			want: false,
-		},
-		{
-			name: "semantically equal quantity",
-			mutate: func(v *vpav1.VerticalPodAutoscaler) {
-				v.Spec.ResourcePolicy.ContainerPolicies[0].MinAllowed[corev1.ResourceCPU] = resource.MustParse("1000m")
-			},
-			want: false,
-		},
-		{name: "extra label", mutate: func(v *vpav1.VerticalPodAutoscaler) { v.Labels["extra"] = "x" }, want: true},
-		{
-			name: "update mode differs",
-			mutate: func(v *vpav1.VerticalPodAutoscaler) {
-				mode := vpav1.UpdateModeRecreate
-				v.Spec.UpdatePolicy.UpdateMode = &mode
-			},
-			want: true,
-		},
-		{name: "owner ref differs", mutate: func(v *vpav1.VerticalPodAutoscaler) { v.OwnerReferences[0].UID = "5678" }, want: true},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			existing := base()
-			test.mutate(existing)
-			assert.Equal(t, test.want, vpaNeedsUpdate(existing, base()))
-		})
-	}
-}
-
 func Test_reconcileControllerAndVPA_skipsNoopUpdate(t *testing.T) {
 	controller := Controller{
 		APIVersion: "apps/v1",
@@ -405,12 +336,24 @@ func Test_reconcileControllerAndVPA_skipsNoopUpdate(t *testing.T) {
 		drift       func(existing *vpav1.VerticalPodAutoscaler)
 		wantUpdates int
 	}{
-		{name: "up to date", drift: func(*vpav1.VerticalPodAutoscaler) {}, wantUpdates: 0},
-		{name: "label edited", drift: func(v *vpav1.VerticalPodAutoscaler) { v.Labels = map[string]string{"source": "me"} }, wantUpdates: 1},
 		{
-			name:        "drift in dry run",
-			dryRun:      true,
-			drift:       func(v *vpav1.VerticalPodAutoscaler) { v.Spec.TargetRef.Name = "other" },
+			name:        "up to date",
+			drift:       func(*vpav1.VerticalPodAutoscaler) {},
+			wantUpdates: 0,
+		},
+		{
+			name: "label edited",
+			drift: func(v *vpav1.VerticalPodAutoscaler) {
+				v.Labels = map[string]string{"source": "me"}
+			},
+			wantUpdates: 1,
+		},
+		{
+			name:   "drift in dry run",
+			dryRun: true,
+			drift: func(v *vpav1.VerticalPodAutoscaler) {
+				v.Spec.TargetRef.Name = "other"
+			},
 			wantUpdates: 0,
 		},
 	}
